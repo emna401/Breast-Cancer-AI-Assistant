@@ -1,0 +1,1 @@
+une version qui repose uniquement sur Plotly (express + graph_objects) et qui permette d’exporter données + graphiques en Excel.
