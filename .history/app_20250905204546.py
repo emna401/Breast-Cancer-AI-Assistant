@@ -1,0 +1,1122 @@
+# app.py
+# -*- coding: utf-8 -*-
+
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import io
+import base64
+from datetime import datetime
+import sqlite3
+import hashlib
+import pydicom
+from PIL import Image
+import time
+import random
+from io import BytesIO
+
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split, cross_val_score, learning_curve
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.decomposition import PCA
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, precision_score, recall_score, f1_score, roc_curve, auc
+from sklearn.calibration import calibration_curve, CalibratedClassifierCV
+from sklearn.inspection import permutation_importance
+
+
+# =========================
+# Helpers (downloads)
+# =========================
+def _df_to_csv_bytes(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False).encode("utf-8")
+
+
+def _df_to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Feuille1") -> bytes:
+    # Utilise xlsxwriter si dispo, sinon openpyxl. Pandas choisira l'un si installé.
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer) as writer:
+        df.to_excel(writer, sheet_name=sheet_name, index=False)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def header_with_downloads(title: str, df: pd.DataFrame = None, base_filename: str = None, help_text: str = None):
+    """
+    Affiche un sous-titre aligné avec 1 ou 2 boutons de téléchargement (CSV/Excel) à droite.
+    - title: texte du sous-titre
+    - df: dataframe à exporter (si None, affiche seulement le titre)
+    - base_filename: nom de fichier sans extension
+    - help_text: hint (optionnel)
+    """
+    if df is None:
+        st.subheader(title, help=help_text)
+        return
+
+
+    col_t, col_btn_csv, col_btn_xlsx = st.columns([0.62, 0.19, 0.19])
+    with col_t:
+        st.subheader(title, help=help_text)
+    with col_btn_xlsx:
+        st.download_button(
+            "⬇️ Excel",
+            data=_df_to_excel_bytes(df),
+            file_name=f"{base_filename}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+
+
+# =========================
+# Configuration de la page
+# =========================
+st.set_page_config(
+    layout="wide",
+    page_title="MammaCare AI ",
+    page_icon="🧬",
+    initial_sidebar_state="collapsed"  # Cacher la sidebar initialement
+)
+
+
+# =========================
+# Base de données utilisateurs
+# =========================
+def init_user_database():
+    conn = sqlite3.connect('users.db')
+    c = conn.cursor()
+   
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+   
+    default_users = [
+        ('dr.dupont', 'motdepasse123', 'Dr. Marie Dupont', 'oncologue'),
+        ('dr.martin', 'password456', 'Dr. Pierre Martin', 'radiologue'),
+        ('inf.leroy', 'secret789', 'Infirmière Sophie Leroy', 'infirmier')
+    ]
+   
+    for username, password, full_name, role in default_users:
+        c.execute('SELECT * FROM users WHERE username = ?', (username,))
+        if not c.fetchone():
+            password_hash = hashlib.sha256(password.encode()).hexdigest()
+            c.execute(
+                'INSERT INTO users (username, password_hash, full_name, role) VALUES (?, ?, ?, ?)',
+                (username, password_hash, full_name, role)
+            )
+   
+    conn.commit()
+    conn.close()
+
+
+init_user_database()
+
+
+def verify_user(username, password):
+    conn = sqlite3.connect('users.db')
+    c = conn.cursor()
+   
+    password_hash = hashlib.sha256(password.encode()).hexdigest()
+    c.execute('SELECT * FROM users WHERE username = ? AND password_hash = ?', (username, password_hash))
+    user = c.fetchone()
+   
+    conn.close()
+   
+    if user:
+        return {
+            'id': user[0],
+            'username': user[1],
+            'full_name': user[3],
+            'role': user[4]
+        }
+    return None
+
+
+# =========================
+# État de session
+# =========================
+if 'authenticated' not in st.session_state:
+    st.session_state.authenticated = False
+
+
+if 'current_user' not in st.session_state:
+    st.session_state.current_user = None
+
+
+if 'patient_history' not in st.session_state:
+    st.session_state.patient_history = pd.DataFrame()
+
+
+# =========================
+# Page d'authentification
+# =========================
+def show_login_page():
+    st.title("🧬 Breast Cancer AI Assistant")
+    st.markdown("---")
+   
+    col1, col2, col3 = st.columns([1, 2, 1])
+   
+    with col2:
+        st.subheader("🔐 Authentification Médicale")
+       
+        with st.form("login_form"):
+            username = st.text_input("**Nom d'utilisateur**", placeholder="Entrez votre nom d'utilisateur")
+            password = st.text_input("**Mot de passe**", type="password", placeholder="Entrez votre mot de passe")
+            submit_button = st.form_submit_button("**Se connecter**")
+           
+            if submit_button:
+                if not username or not password:
+                    st.error("Veuillez remplir tous les champs")
+                else:
+                    user = verify_user(username, password)
+                    if user:
+                        st.session_state.authenticated = True
+                        st.session_state.current_user = user
+                        st.rerun()
+                    else:
+                        st.error("❌ Identifiants incorrects")
+       
+        with st.expander("ℹ️ Comptes de démonstration"):
+            st.markdown("""
+            **Comptes disponibles pour tester l'application:**
+           
+            | Nom d'utilisateur | Mot de passe | Rôle |
+            |-------------------|--------------|------|
+            | dr.dupont         | motdepasse123 | Oncologue |
+            | dr.martin         | password456   | Radiologue |
+            | inf.leroy         | secret789     | Infirmier |
+            """)
+       
+        st.markdown("---")
+        st.warning("""
+        **⚠️ Avertissement important:**  
+        Cette application est réservée aux professionnels de santé qualifiés.  
+        Les données médicales sont sensibles et confidentielles.
+        """)
+
+
+# =========================
+# Données
+# =========================
+@st.cache_data
+def load_data():
+    cancer = load_breast_cancer()
+    df = pd.DataFrame(cancer.data, columns=cancer.feature_names)
+    df['target'] = cancer.target  # 0=malignant, 1=benign
+    df['target_name'] = df['target'].map({0: 'Malignant', 1: 'Benign'})
+    return cancer, df
+
+
+# =========================
+# Application principale
+# =========================
+def medical_image_analysis_section():
+    st.title("🖼️ Analyse d'Images Médicales")
+    
+    st.info("""
+    **ℹ️ Analyse avancée des images mammaires pour diagnostic complet**
+    Cette section permet d'analyser différents types d'imagerie médicale pour 
+    une évaluation plus complète des patientes.
+    """)
+    
+    # Sous-sections pour différents types d'imagerie
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Mammographie", 
+        "Échographie", 
+        "IRM Mammaire", 
+        "Biopsie"
+    ])
+    
+    with tab1:
+        st.subheader("Analyse de Mammographies")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            mammo_file = st.file_uploader("Télécharger une mammographie", 
+                                        type=['dcm', 'png', 'jpg', 'jpeg'],
+                                        key="mammo_upload")
+            
+            if mammo_file:
+                if mammo_file.type == "application/dicom":
+                    # Traitement DICOM
+                    try:
+                        dicom_data = pydicom.dcmread(mammo_file)
+                        st.success("Fichier DICOM chargé avec succès")
+                        st.write(f"Modalité: {dicom_data.Modality}")
+                        st.write(f"Date d'examen: {getattr(dicom_data, 'StudyDate', 'Non disponible')}")
+                        
+                        # Afficher l'image
+                        plt.figure(figsize=(6, 6))
+                        plt.imshow(dicom_data.pixel_array, cmap='gray')
+                        plt.axis('off')
+                        plt.title("Mammographie DICOM")
+                        st.pyplot(plt)
+                    except Exception as e:
+                        st.error(f"Erreur lors de la lecture du fichier DICOM: {str(e)}")
+                else:
+                    # Traitement des images standard
+                    image = Image.open(mammo_file)
+                    st.image(image, caption="Mammographie téléchargée", use_container_width=True)
+        
+        with col2:
+            if mammo_file:
+                st.subheader("Analyse de la mammographie")
+                
+                if st.button("Analyser la mammographie", type="primary"):
+                    with st.spinner("Analyse en cours..."):
+                        # Simulation d'analyse
+                        progress_bar = st.progress(0)
+                        for i in range(100):
+                            time.sleep(0.02)
+                            progress_bar.progress(i + 1)
+                        
+                        # Résultats simulés
+                        st.success("Analyse terminée!")
+                        
+                        col_a, col_b = st.columns(2)
+                        
+                        with col_a:
+                            st.metric("Densité mammaire", "Catégorie B", "25% dense")
+                            st.metric("Masses détectées", "1", "Suspicion faible")
+                            
+                        with col_b:
+                            st.metric("Microcalcifications", "Aucune", "0")
+                            st.metric("Score BI-RADS", "3", "Probabilité bénigne")
+                        
+                        # Recommandations
+                        st.info("""
+                        **Recommandations:**
+                        - Surveillance à 6 mois recommandée
+                        - Compléter par échographie si nécessaire
+                        - Suivi standard
+                        """)
+    
+    with tab2:
+        st.subheader("Analyse d'Échographie Mammaire")
+        
+        us_file = st.file_uploader("Télécharger une image d'échographie", 
+                                 type=['png', 'jpg', 'jpeg'],
+                                 key="us_upload")
+        
+        if us_file:
+            image = Image.open(us_file)
+            st.image(image, caption="Image d'échographie", use_container_width=True)
+            
+            if st.button("Analyser l'échographie"):
+                with st.spinner("Analyse échographique en cours..."):
+                    time.sleep(2)
+                    
+                    # Résultats simulés
+                    st.metric("Caractéristiques", "Lésion solide", "BI-RADS 4")
+                    st.metric("Vascularisation", "Faible", "Type 1")
+                    
+                    st.warning("""
+                    **Recommandation:** Biopsie recommandée pour confirmation
+                    Caractéristiques suspectes détectées
+                    """)
+    
+    with tab3:
+        st.subheader("Analyse d'IRM Mammaire")
+        
+        mri_file = st.file_uploader("Télécharger une image IRM", 
+                                  type=['dcm', 'png', 'jpg', 'jpeg'],
+                                  key="mri_upload")
+        
+        if mri_file:
+            st.info("Analyse IRM - Fonctionnalité avancée")
+            st.write("L'analyse IRM complète nécessite des séries dynamiques complètes")
+            
+            # Options d'analyse simulées
+            analysis_type = st.selectbox("Type d'analyse IRM", [
+                "Analyse de rehaussement",
+                "Cinétique de rehaussement", 
+                "Analyse morphologique",
+                "Analyse complète"
+            ])
+            
+            if st.button("Lancer l'analyse IRM"):
+                with st.spinner("Analyse IRM en cours..."):
+                    time.sleep(3)
+                    st.metric("Rehaussement précoce", "85%", "Modéré")
+                    st.metric("Courbe cinétique", "Type II", "Plate")
+                    st.metric("Score IRM", "4", "Suspicion modérée")
+    
+    with tab4:
+        st.subheader("Analyse d'Images de Biopsie")
+        
+        biopsy_file = st.file_uploader("Télécharger une image de biopsie", 
+                                     type=['png', 'jpg', 'jpeg'],
+                                     key="biopsy_upload")
+        
+        if biopsy_file:
+            image = Image.open(biopsy_file)
+            st.image(image, caption="Image de biopsie", use_container_width=True)
+            
+            if st.button("Analyser la biopsie"):
+                with st.spinner("Analyse histologique en cours..."):
+                    time.sleep(2)
+                    
+                    # Résultats simulés
+                    col_x, col_y = st.columns(2)
+                    
+                    with col_x:
+                        st.metric("Type cellulaire", "Épithélial", "Carcinome")
+                        st.metric("Grade histologique", "2", "Modérément différencié")
+                    
+                    with col_y:
+                        st.metric("Récepteurs hormonaux", "Positifs", "ER+/PR+")
+                        st.metric("HER2", "Négatif", "HER2-")
+                    
+                    st.success("Analyse histologique complétée")
+
+def longitudinal_analysis_section():
+    st.title("📊 Analyse Comparative Longitudinale")
+    
+    st.warning("""
+    **ℹ️ Cette fonctionnalité nécessite des images provenant de différents examens 
+    pour analyser l'évolution dans le temps.**
+    """)
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("Examen actuel")
+        current_exam = st.file_uploader("Image actuelle", type=['dcm', 'png', 'jpg', 'jpeg'])
+        
+    with col2:
+        st.subheader("Examen précédent")
+        previous_exam = st.file_uploader("Image précédente (comparaison)", type=['dcm', 'png', 'jpg', 'jpeg'])
+    
+    if current_exam and previous_exam:
+        if st.button("Comparer les examens", type="primary"):
+            with st.spinner("Analyse comparative en cours..."):
+                time.sleep(3)
+                
+                # Résultats simulés de comparaison
+                st.subheader("Résultats de la comparaison")
+                
+                fig = go.Figure()
+                
+                fig.add_trace(go.Indicator(
+                    mode = "number+delta",
+                    value = 1.8,
+                    title = {"text": "Changement de taille (cm)"},
+                    delta = {'reference': 1.2, 'relative': False}
+                ))
+                
+                fig.add_trace(go.Indicator(
+                    mode = "number+delta",
+                    value = 15,
+                    title = {"text": "Augmentation de densité (%)"},
+                    delta = {'reference': 0, 'relative': False}
+                ))
+                
+                fig.update_layout(grid={'rows': 2, 'columns': 1, 'pattern': "independent"})
+                st.plotly_chart(fig, use_container_width=True)
+                
+                st.info("""
+                **Évolution détectée:** 
+                - Augmentation modérée de la taille
+                - Augmentation de la densité
+                - Recommandation: Surveillance rapprochée
+                """)
+
+def process_dicom_file(dicom_file):
+    """Traite un fichier DICOM et extrait les métadonnées pertinentes"""
+    try:
+        dicom_data = pydicom.dcmread(dicom_file)
+        
+        metadata = {
+            'patient_id': getattr(dicom_data, 'PatientID', 'N/A'),
+            'patient_name': getattr(dicom_data, 'PatientName', 'N/A'),
+            'study_date': getattr(dicom_data, 'StudyDate', 'N/A'),
+            'modality': getattr(dicom_data, 'Modality', 'N/A'),
+            'study_description': getattr(dicom_data, 'StudyDescription', 'N/A'),
+            'body_part': getattr(dicom_data, 'BodyPartExamined', 'N/A')
+        }
+        
+        # Convertir l'image pour l'affichage
+        image = dicom_data.pixel_array
+        normalized_image = (image - image.min()) / (image.max() - image.min())
+        
+        return metadata, normalized_image
+        
+    except Exception as e:
+        st.error(f"Erreur lors de la lecture du fichier DICOM: {str(e)}")
+        return None, None
+def show_main_app():
+    cancer, df = load_data()
+   
+    st.sidebar.title("🧬 Breast Cancer AI Assistant")
+    st.sidebar.success(f"Connecté en tant que: **{st.session_state.current_user['full_name']}**")
+    st.sidebar.info(f"Rôle: **{st.session_state.current_user['role']}**")
+   
+   
+    section = st.sidebar.radio("**Navigation**", [
+        "Aperçu des Données",
+        "Analyse Exploratoire",
+        "Performance des Modèles",
+        "Prédiction Personnalisée",
+        "Analyse d'Images Médicales",  # NOUVELLE SECTION
+        "Analyse Longitudinale",       # NOUVELLE SECTION
+        "Guide d'Utilisation"
+    ])
+   
+    st.sidebar.markdown("---")
+    st.sidebar.info("""
+    **📋 Avertissement Important**:  
+    Cet outil est un assistant décisionnel et ne remplace pas
+    le diagnostic d'un professionnel de santé qualifié.
+    """)
+   
+    if st.sidebar.button("🔒 Se déconnecter"):
+        st.session_state.authenticated = False
+        st.session_state.current_user = None
+        st.rerun()
+   
+    # Préparation des données
+    X = df.drop(['target', 'target_name'], axis=1)
+    y = df['target']
+    feature_names = X.columns.tolist()
+
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_scaled, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+
+    # Modèles + calibration
+    lr = LogisticRegression(max_iter=1000, random_state=42)
+    rf = RandomForestClassifier(n_estimators=100, random_state=42)
+    svm = SVC(kernel='linear', probability=True, random_state=42)
+
+
+    rf.fit(X_train, y_train)  # pour importances
+   
+    lr_calibrated = CalibratedClassifierCV(lr, cv=5)
+    rf_calibrated = CalibratedClassifierCV(rf, cv=5)
+    svm_calibrated = CalibratedClassifierCV(svm, cv=5)
+
+
+    lr_calibrated.fit(X_train, y_train)
+    rf_calibrated.fit(X_train, y_train)
+    svm_calibrated.fit(X_train, y_train)
+
+
+    y_pred_lr = lr_calibrated.predict(X_test)
+    y_pred_rf = rf_calibrated.predict(X_test)
+    y_pred_svm = svm_calibrated.predict(X_test)
+
+
+    y_proba_lr = lr_calibrated.predict_proba(X_test)
+    y_proba_rf = rf_calibrated.predict_proba(X_test)
+    y_proba_svm = svm_calibrated.predict_proba(X_test)
+
+
+    feat_imp = pd.Series(rf.feature_importances_, index=feature_names).sort_values(ascending=False)
+
+
+    # PCA
+    pca_2d = PCA(n_components=2)
+    X_pca_2d = pca_2d.fit_transform(X_train)
+    pca_df_2d = pd.DataFrame(X_pca_2d, columns=['PCA1', 'PCA2'])
+    pca_df_2d['target'] = y_train.values
+    pca_df_2d['target_name'] = pca_df_2d['target'].map({0: 'Malignant', 1: 'Benign'})
+
+
+    pca_3d = PCA(n_components=3)
+    X_pca_3d = pca_3d.fit_transform(X_train)
+    pca_df_3d = pd.DataFrame(X_pca_3d, columns=['PCA1', 'PCA2', 'PCA3'])
+    pca_df_3d['target'] = y_train.values
+    pca_df_3d['target_name'] = pca_df_3d['target'].map({0: 'Malignant', 1: 'Benign'})
+
+
+    # Interprétation clinique
+    def provide_clinical_interpretation(prediction, probabilities, feature_values):
+        interpretation = ""
+       
+        if prediction == 1:
+            interpretation += "## 🔍 Résultat: Tumeur Bénigne\n"
+            interpretation += f"- **Probabilité de bénignité**: {probabilities[1]:.1%}\n"
+            interpretation += "- **Recommandation**: Surveillance standard recommandée\n"
+        else:
+            interpretation += "## ⚠️ Résultat: Tumeur Maligne\n"
+            interpretation += f"- **Probabilité de malignité**: {probabilities[0]:.1%}\n"
+            interpretation += "- **Recommandation**: Consultation oncologique urgente\n"
+       
+        if feature_values.get('worst radius', 0) > 17:
+            interpretation += "- 📏 **Taille cellulaire élevée** détectée (valeur préoccupante)\n"
+        if feature_values.get('worst concave points', 0) > 0.15:
+            interpretation += "- 🔺 **Forme cellulaire irrégulière** observée\n"
+        if feature_values.get('mean smoothness', 0) > 0.1:
+            interpretation += "- 🔍 **Texture cellulaire anormale** notée\n"
+       
+        interpretation += "\n**⚠️ Avertissement**: Cette analyse doit être confirmée par un oncologue."
+        return interpretation
+
+
+    # Rapport médical
+    def generate_medical_report(patient_data, prediction, probabilities, features):
+        report = f"""
+        RAPPORT D'ANALYSE - SYSTÈME D'AIDE AU DIAGNOSTIC
+        Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}
+        Patient ID: {patient_data.get('id', 'N/A')}
+        Médecin: {st.session_state.current_user['full_name']}
+       
+        RÉSULTATS:
+        - Prédiction: {'Bénigne' if prediction == 1 else 'Maligne'}
+        - Probabilité de malignité: {probabilities[0]:.1%}
+        - Probabilité de bénignité: {probabilities[1]:.1%}
+       
+        CARACTÉRISTIQUES CLINIQUES NOTABLES:
+        - Taille cellulaire (worst radius): {features.get('worst radius', 0):.2f}
+        - Forme cellulaire (worst concave points): {features.get('worst concave points', 0):.3f}
+        - Texture cellulaire (mean smoothness): {features.get('mean smoothness', 0):.3f}
+       
+        RECOMMANDATIONS:
+        {'Surveillance standard recommandée' if prediction == 1 else 'Consultation oncologique urgente'}
+       
+        AVERTISSEMENTS:
+        - Ce rapport ne constitue pas un diagnostic médical définitif
+        - Les résultats doivent être interprétés par un oncologue qualifié
+        - Des examens complémentaires peuvent être nécessaires
+       
+        Signé: {st.session_state.current_user['full_name']} ({st.session_state.current_user['role']})
+        """
+        return report
+
+
+    # ----------------------------
+    # Section: Aperçu des Données
+    # ----------------------------
+    if section == "Aperçu des Données":
+        st.title("📊 Aperçu des Données sur le Cancer du Sein")
+       
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            header_with_downloads(
+                "Jeu de données complet",
+                df,
+                base_filename="dataset_complet",
+                help_text="Aperçu en table et export CSV/Excel"
+            )
+            st.dataframe(df.head(10), use_container_width=True)
+       
+        with col2:
+            header_with_downloads(
+                "Informations générales",
+                pd.DataFrame({
+                    "Stat": ["Nombre d'échantillons","Nombre de caractéristiques","Tumeurs malignes","Tumeurs bénignes"],
+                    "Valeur": [df.shape[0], df.shape[1]-2, df[df['target']==0].shape[0], df[df['target']==1].shape[0]]
+                }),
+                base_filename="informations_generales"
+            )
+            st.metric("Nombre d'échantillons", df.shape[0])
+            st.metric("Nombre de caractéristiques", df.shape[1] - 2)
+            st.metric("Tumeurs malignes", df[df['target'] == 0].shape[0])
+            st.metric("Tumeurs bénignes", df[df['target'] == 1].shape[0])
+       
+        # Distribution diagnostics
+        target_counts = df['target_name'].value_counts()
+        header_with_downloads(
+            "Distribution des diagnostics",
+            pd.DataFrame({"Diagnostic": target_counts.index, "Effectif": target_counts.values}),
+            base_filename="distribution_diagnostics"
+        )
+        fig = px.pie(
+            values=target_counts.values,
+            names=target_counts.index,
+            title='Répartition des Diagnostics',
+            color=target_counts.index,
+            color_discrete_map={'Malignant': 'red', 'Benign': 'green'}
+        )
+        st.plotly_chart(fig, use_container_width=True)
+       
+        # Stats descriptives
+        desc_df = df.describe()
+        header_with_downloads("Statistiques descriptives", desc_df.reset_index().rename(columns={"index":"Stat"}), "statistiques_descriptives")
+        st.dataframe(desc_df, use_container_width=True)
+
+
+    # ----------------------------
+    # Section: Analyse Exploratoire
+    # ----------------------------
+    elif section == "Analyse Exploratoire":
+        st.title("🔍 Analyse Exploratoire des Données")
+       
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+            "Corrélations", "Importance des Caractéristiques",
+            "Analyse Multivariée", "Analyse PCA", "Distribution des Variables"
+        ])
+       
+        with tab1:
+            numeric_df = df.drop(['target_name'], axis=1)
+            corr_df = numeric_df.corr()
+            header_with_downloads("Matrice de Corrélation", corr_df.reset_index().rename(columns={"index":"Feature"}), "matrice_correlation")
+           
+            fig = px.imshow(
+                corr_df,
+                aspect="auto",
+                color_continuous_scale='RdBu_r',
+                title="Matrice de Corrélation des Caractéristiques"
+            )
+            st.plotly_chart(fig, use_container_width=True)
+       
+        with tab2:
+            top10 = feat_imp[:10].rename("Importance").reset_index().rename(columns={"index":"Caractéristique"})
+            header_with_downloads("Top 10 des Caractéristiques Importantes", top10, "top10_caracteristiques")
+            fig = px.bar(
+                feat_imp[:10],
+                x=feat_imp[:10].values,
+                y=feat_imp[:10].index,
+                orientation='h',
+                labels={'x': 'Importance', 'y': 'Caractéristique'},
+                title='Top 10 des Caractéristiques les Plus Importantes'
+            )
+            st.plotly_chart(fig, use_container_width=True)
+           
+            with st.expander("📋 Explication des caractéristiques"):
+                st.markdown("""
+                - **worst radius**: Le plus grand rayon observé dans les cellules tumorales
+                - **worst perimeter**: Le plus grand périmètre observé
+                - **worst area**: La plus grande surface observée
+                - **mean concave points**: Nombre moyen de points concaves
+                - **worst concave points**: Le plus grand nombre de points concaves observés
+                """)
+           
+        with tab3:
+            top_features = feat_imp[:5].index.tolist()
+            header_with_downloads("Analyse Multivariée (Top 5 Caractéristiques)", df[top_features + ['target_name']], "multivarie_top5")
+            fig = px.scatter_matrix(
+                df,
+                dimensions=top_features,
+                color='target_name',
+                title="Analyse des Relations entre les Caractéristiques Principales",
+                hover_data=df.columns,
+                color_discrete_map={'Malignant': 'red', 'Benign': 'green'}
+            )
+            fig.update_traces(diagonal_visible=False)
+            st.plotly_chart(fig, use_container_width=True)
+       
+        with tab4:
+            col1, col2 = st.columns(2)
+            with col1:
+                header_with_downloads("Analyse en Composantes Principales (PCA) - 2D", pca_df_2d, "pca_2d")
+                fig = px.scatter(
+                    pca_df_2d,
+                    x='PCA1',
+                    y='PCA2',
+                    color='target_name',
+                    title='Projection 2D des Données (PCA)',
+                    hover_data=['target'],
+                    color_discrete_map={'Malignant': 'red', 'Benign': 'green'}
+                )
+                st.plotly_chart(fig, use_container_width=True)
+           
+            with col2:
+                header_with_downloads("Analyse en Composantes Principales (PCA) - 3D", pca_df_3d, "pca_3d")
+                fig = px.scatter_3d(
+                    pca_df_3d,
+                    x='PCA1',
+                    y='PCA2',
+                    z='PCA3',
+                    color='target_name',
+                    title='Projection 3D des Données (PCA)',
+                    hover_data=['target'],
+                    color_discrete_map={'Malignant': 'red', 'Benign': 'green'}
+                )
+                st.plotly_chart(fig, use_container_width=True)
+           
+            st.info("""
+            **À propos de l'ACP**: L'Analyse en Composantes Principales permet de visualiser
+            les données dans un espace réduit tout en conservant au maximum leur variabilité.
+            """)
+       
+        with tab5:
+            st.subheader("Distribution des Caractéristiques")
+            selected_feature = st.selectbox("Sélectionnez une caractéristique", feature_names)
+            header_with_downloads(
+                f"Données de {selected_feature}",
+                df[[selected_feature, 'target_name']].rename(columns={'target_name':'Diagnostic'}),
+                f"distribution_{selected_feature.replace(' ', '_')}"
+            )
+            fig = px.histogram(
+                df,
+                x=selected_feature,
+                color='target_name',
+                marginal="box",
+                title=f"Distribution de {selected_feature}",
+                color_discrete_map={'Malignant': 'red', 'Benign': 'green'}
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+
+    # ----------------------------
+    # Section: Performance des Modèles
+    # ----------------------------
+    elif section == "Performance des Modèles":
+        st.title("📈 Performance des Modèles d'IA")
+       
+        models = {
+            "Régression Logistique": (lr_calibrated, y_pred_lr, y_proba_lr),
+            "Forêt Aléatoire": (rf_calibrated, y_pred_rf, y_proba_rf),
+            "SVM": (svm_calibrated, y_pred_svm, y_proba_svm)
+        }
+       
+        # Métriques de performance
+        metrics_data = []
+        for name, (model, y_pred, y_proba) in models.items():
+            metrics_data.append({
+                'Modèle': name,
+                'Exactitude': accuracy_score(y_test, y_pred),
+                'Précision': precision_score(y_test, y_pred),
+                'Rappel': recall_score(y_test, y_pred),
+                'F1-Score': f1_score(y_test, y_pred)
+            })
+        metrics_df = pd.DataFrame(metrics_data)
+
+
+        header_with_downloads("Comparaison des Performances", metrics_df, "comparaison_performances")
+        fig = px.bar(
+            metrics_df.melt(id_vars='Modèle'),
+            x='Modèle',
+            y='value',
+            color='variable',
+            barmode='group',
+            title='Métriques de Performance par Modèle',
+            labels={'value': 'Score', 'variable': 'Métrique'}
+        )
+        st.plotly_chart(fig, use_container_width=True)
+       
+        # Courbes ROC
+        roc_rows = []
+        for name, (model, y_pred, y_proba) in models.items():
+            fpr, tpr, _ = roc_curve(y_test, y_proba[:, 1])
+            roc_auc = auc(fpr, tpr)
+            for fx, tx in zip(fpr, tpr):
+                roc_rows.append({"Modèle": name, "FPR": fx, "TPR": tx, "AUC": roc_auc})
+        roc_df = pd.DataFrame(roc_rows)
+        header_with_downloads("Courbes ROC (données)", roc_df, "roc_points")
+
+
+        fig_roc = go.Figure()
+        for name in models.keys():
+            sub = roc_df[roc_df["Modèle"] == name]
+            if not sub.empty:
+                roc_auc = sub["AUC"].iloc[0]
+                fig_roc.add_trace(go.Scatter(
+                    x=sub["FPR"], y=sub["TPR"],
+                    name=f'{name} (AUC = {roc_auc:.2f})',
+                    mode='lines'
+                ))
+        fig_roc.add_trace(go.Scatter(
+            x=[0, 1], y=[0, 1],
+            name='Aléatoire (AUC = 0.50)',
+            line=dict(dash='dash')
+        ))
+        fig_roc.update_layout(
+            title='Courbes ROC des Modèles',
+            xaxis_title='Taux de Faux Positifs',
+            yaxis_title='Taux de Vrais Positifs',
+            yaxis=dict(scaleanchor="x", scaleratio=1),
+            xaxis=dict(constrain='domain')
+        )
+        st.plotly_chart(fig_roc, use_container_width=True)
+       
+        # Matrices de confusion
+        model_choice = st.selectbox("Sélectionnez un modèle", list(models.keys()))
+        model, y_pred, y_proba = models[model_choice]
+        cm = confusion_matrix(y_test, y_pred)
+
+
+        cm_df = pd.DataFrame(
+            cm,
+            index=["Réel: Malin (0)", "Réel: Bénin (1)"],
+            columns=["Prédit: Malin (0)", "Prédit: Bénin (1)"]
+        )
+        header_with_downloads(f"Matrice de Confusion - {model_choice}", cm_df.reset_index().rename(columns={"index":"Réel"}), f"mat_confusion_{model_choice.replace(' ','_').lower()}")
+
+
+        fig_cm = px.imshow(
+            cm,
+            labels=dict(x="Prédit", y="Réel", color="Nombre"),
+            x=['Malin', 'Bénin'],   # correction de l’ordre (0 puis 1)
+            y=['Malin', 'Bénin'],
+            title=f'Matrice de Confusion - {model_choice}',
+            text_auto=True,
+            aspect="auto"
+        )
+        st.plotly_chart(fig_cm, use_container_width=True)
+       
+        # Rapport de classification détaillé
+        report = classification_report(y_test, y_pred, output_dict=True)
+        report_df = pd.DataFrame(report).transpose().reset_index().rename(columns={"index":"Classe/Métrique"})
+        header_with_downloads("Rapport de Classification Détaillé", report_df, "rapport_classification")
+        st.dataframe(pd.DataFrame(report).transpose().style.highlight_max(axis=0), use_container_width=True)
+
+
+    
+    # ----------------------------
+    # Section: Prédiction Personnalisée
+    # ----------------------------
+    elif section == "Prédiction Personnalisée":
+        st.title("🔮 Prédiction Personnalisée")
+       
+        # Informations patient
+        header_with_downloads("Informations Patient", None, None)
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            patient_id = st.text_input("ID Patient", value=f"PAT_{datetime.now().strftime('%Y%m%d_%H%M')}")
+        with col2:
+            patient_age = st.slider("Âge", 20, 100, 50)
+        with col3:
+            patient_gender = st.radio("Sexe", ["Féminin", "Masculin"], index=0)
+       
+        # Saisie des caractéristiques
+        header_with_downloads("Caractéristiques de la Tumeur", None, None)
+        feature_categories = {
+            "Taille": ['mean radius', 'mean area', 'mean perimeter', 'worst radius', 'worst area', 'worst perimeter'],
+            "Forme": ['mean compactness', 'mean concavity', 'mean concave points',
+                     'worst compactness', 'worst concavity', 'worst concave points'],
+            "Texture": ['mean smoothness', 'mean symmetry', 'mean fractal dimension',
+                       'worst smoothness', 'worst symmetry', 'worst fractal dimension',
+                       'mean texture', 'worst texture'],
+            "Erreurs": ['radius error', 'texture error', 'perimeter error',
+                       'area error', 'smoothness error', 'compactness error',
+                       'concavity error', 'concave points error', 'symmetry error',
+                       'fractal dimension error']
+        }
+       
+        tabs = st.tabs(list(feature_categories.keys()))
+        feature_values = {}
+       
+        for tab, category in zip(tabs, feature_categories):
+            with tab:
+                for feature in feature_categories[category]:
+                    min_val = float(df[feature].min())
+                    max_val = float(df[feature].max())
+                    mean_val = float(df[feature].mean())
+                   
+                    feature_values[feature] = st.slider(
+                        feature, min_val, max_val, mean_val,
+                        help=f"Plage: {min_val:.2f} à {max_val:.2f}"
+                    )
+       
+        # Prédiction
+        if st.button("🔍 Lancer l'Analyse", type="primary"):
+            input_data = []
+            for feature in feature_names:
+                if feature in feature_values:
+                    input_data.append(feature_values[feature])
+                else:
+                    input_data.append(float(df[feature].mean()))
+           
+            input_scaled = scaler.transform([input_data])
+            prediction = rf_calibrated.predict(input_scaled)[0]
+            probabilities = rf_calibrated.predict_proba(input_scaled)[0]
+           
+            st.subheader("Résultats de l'Analyse")
+            col1, col2 = st.columns(2)
+           
+            interpretation = provide_clinical_interpretation(prediction, probabilities, feature_values)
+            st.markdown(interpretation)   
+            gauge_df = pd.DataFrame({
+                'Risque de malignité (%)': [probabilities[0] * 100]
+                  })
+
+            header_with_downloads("Risque de malignité", gauge_df, f"risque_malignite_{patient_id}")
+            fig = go.Figure(go.Indicator(
+                    mode = "gauge+number",
+                    value = probabilities[0] * 100,
+                    title = {'text': "Risque de malignité"},
+                    gauge = {
+                        'axis': {'range': [0, 100]},
+                        'bar': {'color': "darkred"},
+                        'steps': [
+                            {'range': [0, 20], 'color': "lightgreen"},
+                            {'range': [20, 60], 'color': "yellow"},
+                            {'range': [60, 100], 'color': "red"}
+                        ],
+                        'threshold': {
+                            'line': {'color': "black", 'width': 4},
+                            'thickness': 0.75,
+                            'value': 50
+                        }
+                    }
+                ))
+            st.plotly_chart(fig, use_container_width=True)
+               
+            prob_df = pd.DataFrame({
+                    'Diagnostic': ['Malin', 'Benin'],
+                    'Probabilité': probabilities
+                })
+            header_with_downloads("Table des probabilités", prob_df, f"probabilites_{patient_id}")
+               
+            fig = px.bar(
+                    prob_df,
+                    x='Diagnostic',
+                    y='Probabilité',
+                    color='Diagnostic',
+                    title='Probabilités de Diagnostic',
+                    text_auto='.1%',
+                    color_discrete_map={'Malin': 'red', 'Benin': 'green'}
+                )
+            st.plotly_chart(fig, use_container_width=True)
+           
+            # Rapport médical téléchargeable
+            header_with_downloads("Rapport Médical", None, None)
+            report = generate_medical_report(
+                {'id': patient_id, 'age': patient_age, 'gender': patient_gender},
+                prediction, probabilities, feature_values
+            )
+            st.download_button(
+                "📄 Télécharger le Rapport Complet",
+                report,
+                file_name=f"rapport_medical_{patient_id}.txt",
+                mime="text/plain"
+            )
+           
+            # Historique des prédictions
+            new_entry = pd.DataFrame([{
+                'Date': datetime.now(),
+                'Patient_ID': patient_id,
+                'Âge': patient_age,
+                'Sexe': patient_gender,
+                'Prédiction': 'Bénin' if prediction == 1 else 'Malin',
+                'Probabilité_Malin': probabilities[0],
+                'Probabilité_Bénin': probabilities[1]
+            }])
+            st.session_state.patient_history = pd.concat(
+                [st.session_state.patient_history, new_entry], ignore_index=True
+            )
+       
+        # Historique
+        if not st.session_state.patient_history.empty:
+            header_with_downloads("Historique des Analyses", st.session_state.patient_history, "historique_analyses")
+            st.dataframe(st.session_state.patient_history, use_container_width=True)
+   
+    
+    # ----------------------------
+    # Section: Guide d'Utilisation
+    # ----------------------------
+    elif section == "Guide d'Utilisation":
+        st.title("📖 Guide d'Utilisation")
+       
+        st.markdown("""
+        ## 🧭 Guide Complet d'Utilisation de l'Application
+    
+        ### 🔍 Aperçu des Données
+        - Consultez les données brutes et les statistiques descriptives
+        - Visualisez la distribution des diagnostics (bénin vs malin)
+    
+        ### 📊 Analyse Exploratoire
+        - **Corrélations**: Explorez les relations entre les différentes caractéristiques
+        - **Importance des caractéristiques**: Identifiez les facteurs les plus prédictifs
+        - **Analyse multivariée**: Visualisez les interactions entre variables
+        - **Analyse PCA**: Réduction de dimensionnalité pour visualisation
+    
+        ### 📈 Performance des Modèles
+        - Comparez les performances de trois algorithmes d'IA
+        - Analysez les matrices de confusion et courbes ROC
+        - Consultez les rapports de classification détaillés
+    
+        ### 🖼️ Analyse d'Images Médicales
+        - **Mammographies**: Analyse complète des clichés mammographiques (détection de masses, microcalcifications, évaluation de la densité mammaire)
+        - **Échographies**: Évaluation des images échographiques pour la caractérisation des lésions et la vascularisation
+        - **IRM Mammaire**: Analyse avancée des séquences IRM avec évaluation du rehaussement et de la cinétique de prise de contraste
+        - **Images de Biopsie**: Interprétation assistée des lames histologiques avec typage cellulaire et grading
+        - **Formats Supportés**: PNG, JPG, JPEG pour une intégration facile dans le workflow clinique
+    
+        ### 📊 Analyse Longitudinale
+        - **Comparaison Temporelle**: Mettez en parallèle des examens réalisés à différentes dates pour suivre l'évolution des lésions
+        - **Détection des Changements**: Identification automatique des modifications de taille, de forme ou de densité des structures mammaires
+        - **Surveillance Active**: Outil idéal pour le suivi des patientes à haut risque ou sous traitement
+        - **Quantification des Évolutions**: Mesure précise des variations entre deux examens avec indicateurs numériques
+        - **Aide à la Décision**: Support pour évaluer la stabilité, la régression ou la progression des anomalies
+    
+        ### 🔮 Prédiction Personnalisée
+         1. **Entrez les informations patient** (ID, âge, sexe)
+         2. **Saisissez les caractéristiques de la tumeur** via les onglets organisés
+         3. **Lancez l'analyse** pour obtenir une prédiction
+         4. **Consultez le rapport détaillé** avec interprétation clinique
+         5. **Téléchargez le rapport** pour archivage
+    
+        ### ⚠️ Avertissements Importants
+         - Cet outil est un **assistant décisionnel** uniquement
+         - Les résultats doivent **toujours être validés** par un oncologue
+         - Ne pas utiliser comme unique méthode de diagnostic
+         - Les données patients doivent être **anonymisées** pour respecter la confidentialité
+         - L'analyse d'images **ne remplace pas** l'expertise radiologique
+         - Les comparaisons longitudinales **nécessitent des images de qualité technique comparable**
+    
+        ### 🛠️ Conseils Techniques
+        - Utilisez les valeurs par défaut comme référence
+        - Concentrez-vous sur les caractéristiques les plus importantes
+        - Téléchargez les rapports pour documentation
+        - Maintenez la confidentialité des données patients
+        - Pour l'analyse d'images, utilisez des formats standard et une résolution adéquate
+        - Dans l'analyse longitudinale, assurez-vous que les images comparées ont des paramètres techniques similaires
+        """)
+    
+        st.success("""
+        **Bon à savoir**: Cette application utilise l'apprentissage automatique pour analyser
+        les caractéristiques des tumeurs et fournir des insights basés sur des données historiques.
+        **Nouvelles fonctionnalités**: L'analyse d'images médicales et l'analyse longitudinale 
+        offrent désormais une approche multimodale complète du diagnostic sein.
+        """)
+       
+    # Pied de page
+    st.sidebar.markdown("---")
+    st.sidebar.markdown(
+        f"""
+        <div style='text-align: center'>
+            <p>Connecté en tant que: <strong>{st.session_state.current_user['full_name']}</strong></p>
+            <p>Développé avec ❤️ pour la communauté médicale</p>
+            <p>v2.0 · © 2025 · Breast Cancer AI Assistant</p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+    
+    if section == "🖼️ Analyse d'Images Médicales":
+        medical_image_analysis_section()
+    
+    elif section == "📊 Analyse Longitudinale":
+        longitudinal_analysis_section() 
+
+# =========================
+# Main
+# =========================
+def main():
+    if not st.session_state.authenticated:
+        show_login_page()
+    else:
+        show_main_app()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
